@@ -36,12 +36,20 @@ class DETRVAE(nn.Module):
     def __init__(self, backbones, transformer, encoder, state_dim, num_queries, camera_names):
         """ Initializes the model.
         Parameters:
-            backbones: torch module of the backbone to be used. See backbone.py
-            transformer: torch module of the transformer architecture. See transformer.py
+            backbones: torch module of the backbone to be used for **image encoding**. See backbone.py. 
+            transformer: torch module of the transformer architecture to decode. See transformer.py
             state_dim: robot state dimension of the environment
             num_queries: number of object queries, ie detection slot. This is the maximal number of objects
                          DETR can detect in a single image. For COCO, we recommend 100 queries.
             aux_loss: True if auxiliary decoding losses (loss at each decoder layer) are to be used.
+
+        Explanation:
+            - num_queries是action chunk size
+            - action head将transformer的输出映射到action
+            - is_pad_head用于判断该action是否是padding（为了凑齐chunk而填充的数据）
+            - query_embed作为transformer decoder的查询(什么时刻输出什么动作)，是可学习的位置嵌入
+            - latent_out_proj将VAE采样的latent变量映射到transformer decoder的输入(要确保输入token的维度一致)
+            - additional_pos_embed是transformer decoder的额外位置嵌入，用于区分proprioception和latent token
         """
         super().__init__()
         self.num_queries = num_queries
@@ -49,27 +57,27 @@ class DETRVAE(nn.Module):
         self.transformer = transformer
         self.encoder = encoder
         hidden_dim = transformer.d_model
-        self.action_head = nn.Linear(hidden_dim, state_dim)
-        self.is_pad_head = nn.Linear(hidden_dim, 1)
-        self.query_embed = nn.Embedding(num_queries, hidden_dim)
+        self.action_head = nn.Linear(hidden_dim, state_dim) # project transformer output to action dimension
+        self.is_pad_head = nn.Linear(hidden_dim, 1) # decide the action is padding or not (是否是为了凑齐chunk所填充的数据)
+        self.query_embed = nn.Embedding(num_queries, hidden_dim)    # 论文中的position embeddings, 用于decoder的查询，代码中是可学习参数
         if backbones is not None:
             self.input_proj = nn.Conv2d(backbones[0].num_channels, hidden_dim, kernel_size=1)
             self.backbones = nn.ModuleList(backbones)
-            self.input_proj_robot_state = nn.Linear(14, hidden_dim)
-        else:
+            self.input_proj_robot_state = nn.Linear(state_dim, hidden_dim)
+        else:   # no image input, only env state input
             # input_dim = 14 + 7 # robot_state + env_state
             self.input_proj_robot_state = nn.Linear(14, hidden_dim)
             self.input_proj_env_state = nn.Linear(7, hidden_dim)
             self.pos = torch.nn.Embedding(2, hidden_dim)
             self.backbones = None
 
-        # encoder extra parameters
+        # VAE encoder extra parameters, output "z" style variable
         self.latent_dim = 32 # final size of latent z # TODO tune
         self.cls_embed = nn.Embedding(1, hidden_dim) # extra cls token embedding
-        self.encoder_action_proj = nn.Linear(14, hidden_dim) # project action to embedding
-        self.encoder_joint_proj = nn.Linear(14, hidden_dim)  # project qpos to embedding
-        self.latent_proj = nn.Linear(hidden_dim, self.latent_dim*2) # project hidden state to latent std, var
-        self.register_buffer('pos_table', get_sinusoid_encoding_table(1+1+num_queries, hidden_dim)) # [CLS], qpos, a_seq
+        self.encoder_action_proj = nn.Linear(state_dim, hidden_dim) # project action to embedding
+        self.encoder_joint_proj = nn.Linear(state_dim, hidden_dim)  # project qpos to embedding
+        self.latent_proj = nn.Linear(hidden_dim, self.latent_dim*2) # project hidden state to latent std, var of "z"
+        self.register_buffer('pos_table', get_sinusoid_encoding_table(1+1+num_queries, hidden_dim)) # sin encoder position of [CLS], qpos, a_seq
 
         # decoder extra parameters
         self.latent_out_proj = nn.Linear(self.latent_dim, hidden_dim) # project latent sample to embedding
@@ -77,10 +85,14 @@ class DETRVAE(nn.Module):
 
     def forward(self, qpos, image, env_state, actions=None, is_pad=None):
         """
-        qpos: batch, qpos_dim
-        image: batch, num_cam, channel, height, width
-        env_state: None
-        actions: batch, seq, action_dim
+        Args:
+            qpos: batch, qpos_dim
+            image: batch, num_cam, channel, height, width
+            env_state: None
+            actions: batch, seq, action_dim
+
+        Explanation:
+            - mu, logvar: VAE encoder output (z style variable) distribution parameters
         """
         is_training = actions is not None # train or val
         bs, _ = qpos.shape
@@ -98,7 +110,7 @@ class DETRVAE(nn.Module):
             cls_joint_is_pad = torch.full((bs, 2), False).to(qpos.device) # False: not a padding
             is_pad = torch.cat([cls_joint_is_pad, is_pad], axis=1)  # (bs, seq+1)
             # obtain position embedding
-            pos_embed = self.pos_table.clone().detach()
+            pos_embed = self.pos_table.clone().detach() # position embeddings for CAVE [CLS], qpos, a_seq
             pos_embed = pos_embed.permute(1, 0, 2)  # (seq+1, 1, hidden_dim)
             # query model
             encoder_output = self.encoder(encoder_input, pos=pos_embed, src_key_padding_mask=is_pad)
@@ -106,8 +118,8 @@ class DETRVAE(nn.Module):
             latent_info = self.latent_proj(encoder_output)
             mu = latent_info[:, :self.latent_dim]
             logvar = latent_info[:, self.latent_dim:]
-            latent_sample = reparametrize(mu, logvar)
-            latent_input = self.latent_out_proj(latent_sample)
+            latent_sample = reparametrize(mu, logvar)   # sample a latent "z"
+            latent_input = self.latent_out_proj(latent_sample)  # 采用得到的z向量要用作transformer decoder的输入
         else:
             mu = logvar = None
             latent_sample = torch.zeros([bs, self.latent_dim], dtype=torch.float32).to(qpos.device)
@@ -227,7 +239,8 @@ def build_encoder(args):
 
 
 def build(args):
-    state_dim = 14 # TODO hardcode
+    # state_dim = 14 # TODO hardcode
+    state_dim = args.action_dim # from imitate_episodes.py
 
     # From state
     # backbone = None # from state for now, no need for conv nets

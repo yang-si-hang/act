@@ -1,3 +1,10 @@
+"""
+使用脚本策略在模拟中生成演示数据。
+两个任务：'sim_transfer_cube_scripted'和'sim_insertion_scripted'
+
+# 2025-12-2
+修改原代码以仅保存成功的episode，并添加最大尝试次数以防止无限运行
+"""
 import time
 import os
 import numpy as np
@@ -27,6 +34,8 @@ def main(args):
     dataset_dir = args['dataset_dir']
     num_episodes = args['num_episodes']
     onscreen_render = args['onscreen_render']
+    save_success_only = args.get('save_success_only', False)
+    max_episodes = args.get('max_episodes', num_episodes * 3 if num_episodes else 100)
     inject_noise = False
     render_cam_name = 'angle'
 
@@ -43,7 +52,13 @@ def main(args):
         raise NotImplementedError
 
     success = []
-    for episode_idx in range(num_episodes):
+    saved = 0
+    attempts = 0
+
+    # Loop until we saved desired episodes or hit max attempts
+    while (num_episodes is None or saved < num_episodes) and (max_episodes is None or attempts < max_episodes):
+        episode_idx = attempts
+        attempts += 1
         print(f'{episode_idx=}')
         print('Rollout out EE space scripted policy')
         # setup the environment
@@ -67,7 +82,8 @@ def main(args):
 
         episode_return = np.sum([ts.reward for ts in episode[1:]])
         episode_max_reward = np.max([ts.reward for ts in episode[1:]])
-        if episode_max_reward == env.task.max_reward:
+        is_success = episode_max_reward == env.task.max_reward
+        if is_success:
             print(f"{episode_idx=} Successful, {episode_return=}")
         else:
             print(f"{episode_idx=} Failed")
@@ -110,7 +126,8 @@ def main(args):
 
         episode_return = np.sum([ts.reward for ts in episode_replay[1:]])
         episode_max_reward = np.max([ts.reward for ts in episode_replay[1:]])
-        if episode_max_reward == env.task.max_reward:
+        is_success = episode_max_reward == env.task.max_reward
+        if is_success:
             success.append(1)
             print(f"{episode_idx=} Successful, {episode_return=}")
         else:
@@ -118,6 +135,11 @@ def main(args):
             print(f"{episode_idx=} Failed")
 
         plt.close()
+
+        # If only saving successes and this episode failed, skip writing
+        if save_success_only and not is_success:
+            print("Skipping save for failed episode due to save_success_only=True")
+            continue
 
         """
         For each timestep:
@@ -140,7 +162,7 @@ def main(args):
 
         # because the replaying, there will be eps_len + 1 actions and eps_len + 2 timesteps
         # truncate here to be consistent
-        joint_traj = joint_traj[:-1]
+        joint_traj = joint_traj[:-1]    # ee_sim是末端位姿, replay时使用关节角度
         episode_replay = episode_replay[:-1]
 
         # len(joint_traj) i.e. actions: max_timesteps
@@ -157,7 +179,9 @@ def main(args):
 
         # HDF5
         t0 = time.time()
-        dataset_path = os.path.join(dataset_dir, f'episode_{episode_idx}')
+        # Use consecutive indices for saved datasets when save_success_only is True
+        dataset_index = saved if save_success_only else episode_idx
+        dataset_path = os.path.join(dataset_dir, f'episode_{dataset_index}')
         with h5py.File(dataset_path + '.hdf5', 'w', rdcc_nbytes=1024 ** 2 * 2) as root:
             root.attrs['sim'] = True
             obs = root.create_group('observations')
@@ -173,10 +197,12 @@ def main(args):
 
             for name, array in data_dict.items():
                 root[name][...] = array
+        saved += 1
         print(f'Saving: {time.time() - t0:.1f} secs\n')
 
     print(f'Saved to {dataset_dir}')
     print(f'Success: {np.sum(success)} / {len(success)}')
+    print(f'Attempts: {attempts}, Saved: {saved}')
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
@@ -184,6 +210,7 @@ if __name__ == '__main__':
     parser.add_argument('--dataset_dir', action='store', type=str, help='dataset saving dir', required=True)
     parser.add_argument('--num_episodes', action='store', type=int, help='num_episodes', required=False)
     parser.add_argument('--onscreen_render', action='store_true')
-    
+    parser.add_argument('--save_success_only', action='store_true', help='只保存成功的episode')
+    parser.add_argument('--max_episodes', action='store', type=int, help='最多尝试的episode数量（用于防止无限运行）', required=False)
     main(vars(parser.parse_args()))
 

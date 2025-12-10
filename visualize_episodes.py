@@ -4,11 +4,21 @@ import cv2
 import h5py
 import argparse
 
+# Force headless backend before importing pyplot
+import matplotlib
+if os.environ.get("DISPLAY", "") == "" or os.environ.get("MPLBACKEND", "").lower() != "" or True:
+    # Always use Agg to ensure headless safety (no GUI required)
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+
 from constants import DT
 
-import IPython
-e = IPython.embed
+# Make IPython optional in headless/minimal envs
+try:
+    import IPython
+    e = IPython.embed
+except ImportError:
+    e = lambda *args, **kwargs: None
 
 JOINT_NAMES = ["waist", "shoulder", "elbow", "forearm_roll", "wrist_angle", "wrist_rotate"]
 STATE_NAMES = JOINT_NAMES + ["gripper"]
